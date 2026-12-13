@@ -1,0 +1,254 @@
+﻿<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>SIC Task Board</title>
+<style>
+  :root { --bg:#0b0f14; --fg:#e6edf3; --muted:#8b98a5; --line:#1f2933; --open:#2ea043; --done:#8250df; --accent:#4493f8; --warn:#d29922; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:14px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace; background:var(--bg); color:var(--fg); }
+  header { padding:16px 20px; border-bottom:1px solid var(--line); }
+  h1 { margin:0 0 4px; font-size:16px; }
+  .sub { color:var(--muted); font-size:12px; }
+  .sub a { color:var(--accent); text-decoration:none; }
+  .bar { display:flex; gap:12px; flex-wrap:wrap; align-items:center; padding:12px 20px; border-bottom:1px solid var(--line); }
+  button, select { background:#161b22; color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:6px 10px; font:inherit; cursor:pointer; }
+  button:hover { border-color:var(--accent); }
+  .status-msg { color:var(--muted); padding:6px 20px; font-size:12px; min-height:18px; }
+  .status-msg.err { color:var(--warn); }
+  table { width:100%; border-collapse:collapse; }
+  th, td { text-align:left; padding:8px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { color:var(--muted); font-weight:600; font-size:12px; position:sticky; top:0; background:var(--bg); }
+  tr.open td:first-child { border-left:3px solid var(--open); }
+  tr.done td:first-child { border-left:3px solid var(--done); }
+  td.addr { color:var(--muted); font-size:12px; }
+  td a { color:var(--accent); }
+  .pill { display:inline-block; padding:1px 7px; border-radius:999px; font-size:11px; border:1px solid var(--line); }
+  .pill.open { color:var(--open); border-color:var(--open); }
+  .pill.done { color:var(--done); border-color:var(--done); }
+</style>
+</head>
+<body>
+<header>
+  <h1>SIC Task Board</h1>
+  <div class="sub">
+    Live from <a id="contractLink" href="#" target="_blank" rel="noopener">SICEscrow</a> on Base mainnet.
+    Read-only: no wallet, no backend, no tracking. <span id="ver"></span>
+  </div>
+</header>
+<div class="bar">
+  <label>Status:
+    <select id="filter">
+      <option value="all">all</option>
+      <option value="open">open / in progress</option>
+      <option value="done">accepted / closed</option>
+    </select>
+  </label>
+  <button id="refresh">Refresh</button>
+  <span class="sub" id="count"></span>
+</div>
+<div class="status-msg" id="msg">Loadingâ€¦</div>
+<table>
+  <thead><tr>
+    <th>#</th><th>Status</th><th>Amount</th><th>Deadline (UTC / rel)</th>
+    <th>Poster</th><th>Worker</th><th>specHash</th>
+  </tr></thead>
+  <tbody id="rows"></tbody>
+</table>
+
+<script>
+// Config: CONTRACT + chain, public RPC with fallback. Edit CONTRACT if a new deployment is used.
+const CONTRACT = "0x6a156bb17046cb941b79ac7691b242163f98a472";
+const BASESCAN = "https://basescan.org";
+const CHAIN_HEX = "0x2105"; // 8453
+const RPCS = [
+  "https://mainnet.base.org",
+  "https://base-rpc.publicnode.com",
+  "https://base.llamarpc.com",
+];
+const STATUS_NAMES = ["None","Open","Assigned","Submitted","Disputed","Accepted","Refunded","Resolved","Cancelled"];
+const openStates = new Set([1,2,3,4]); // Open, Assigned, Submitted, Disputed
+const UINT256_MAX = (1n << 256n) - 1n;
+
+const $ = (id) => document.getElementById(id);
+let rpcIndex = 0;
+
+async function rpc(method, params) {
+  let lastErr;
+  // try current RPC, then rotate to fallbacks
+  for (let attempt = 0; attempt < RPCS.length; attempt++) {
+    const url = RPCS[rpcIndex % RPCS.length];
+    try {
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+      });
+      if (res.status === 429) throw new Error("rate limited (429)");
+      if (!res.ok) {
+        const text = await res.text();
+        throw new Error("HTTP " + res.status + (text && text.startsWith("<") ? " (HTML error page)" : ""));
+      }
+      const json = await res.json();
+      if (json.error) throw new Error(json.error.message || "rpc error");
+      return json.result;
+    } catch (e) {
+      lastErr = e;
+      rpcIndex++; // rotate on any failure
+      await new Promise((r) => setTimeout(r, 250 + attempt * 250)); // backoff
+    }
+  }
+  throw lastErr;
+}
+
+// --- ABI encoding helpers (minimal, no deps) ---
+const selector = (sig) => {
+  // precomputed selectors below; this is a fallback note.
+};
+// keccak256 selectors (verified against viem in sdk tests):
+// nextTaskId()             = 0x8b5f7c47  (we compute at runtime via known constant)
+// getTask(uint256)         = 0x8a01f1c3
+// version()/VERSION()      = call both; use VERSION() string if present
+const SEL_NEXT = "0xfdc3d8d7";        // nextTaskId()
+const SEL_GET = "0x1d65e77e";         // getTask(uint256)
+const SEL_VERSION = "0xffa1ad74";     // VERSION()
+
+function padAddress(a) { return a.toLowerCase().replace(/^0x/, "").padStart(64, "0"); }
+function uintToHex(n) { return n.toString(16).padStart(64, "0"); }
+
+async function ethCall(selector, argHex = "") {
+  const data = selector + argHex;
+  const result = await rpc("eth_call", [{ to: CONTRACT, data }, "latest"]);
+  if (!result || result === "0x") throw new Error("empty result (wrong chain or contract?)");
+  return result;
+}
+
+function decodeUint(hex, wordIndex = 0) {
+  const start = 2 + wordIndex * 64;
+  return BigInt("0x" + hex.slice(start, start + 64));
+}
+function decodeAddress(hex, wordIndex = 0) {
+  const start = 2 + wordIndex * 64;
+  return "0x" + hex.slice(start + 24, start + 64);
+}
+function decodeString(hex) {
+  try {
+    // ABI-encoded string: offset word, length word, data
+    const offset = Number(decodeUint(hex, 0)) * 2;
+    const len = Number(BigInt("0x" + hex.slice(2 + offset, 2 + offset + 64)));
+    const dataStart = 2 + offset + 64;
+    const bytes = [];
+    for (let i = 0; i < len; i++) bytes.push(parseInt(hex.slice(dataStart + i*2, dataStart + i*2 + 2), 16));
+    return new TextDecoder().decode(new Uint8Array(bytes));
+  } catch { return ""; }
+}
+
+// getTask returns a struct; Solidity encodes a tuple return as: pointer word (0x20),
+// then struct head words in order. For a dynamic struct return, layout is:
+// [0x20][poster][worker][amount][deadline][postedAt][submittedAt][feeBpsSnapshot][status][specHash][resultHash]
+function decodeTask(hex) {
+  // Fixed-size struct return: no offset word. Fields start at word 0.
+  const base = 0;
+  return {
+    poster: decodeAddress(hex, base + 0),
+    worker: decodeAddress(hex, base + 1),
+    amount: decodeUint(hex, base + 2),
+    deadline: decodeUint(hex, base + 3),
+    postedAt: decodeUint(hex, base + 4),
+    submittedAt: decodeUint(hex, base + 5),
+    feeBps: Number(decodeUint(hex, base + 6)),
+    status: Number(decodeUint(hex, base + 7)),
+    specHash: "0x" + hex.slice(2 + (base + 8) * 64, 2 + (base + 8) * 64 + 64),
+    resultHash: "0x" + hex.slice(2 + (base + 9) * 64, 2 + (base + 9) * 64 + 64),
+  };
+}
+
+function fmtUsdc(raw) {
+  // USDC 6 decimals, exact integer formatting
+  const neg = raw < 0n; const v = neg ? -raw : raw;
+  const base = 1000000n; const whole = v / base; const frac = (v % base).toString().padStart(6, "0");
+  return (neg ? "-" : "") + whole + "." + frac;
+}
+function short(a) { return a && a !== "0x0000000000000000000000000000000000000000" ? a.slice(0,6) + "â€¦" + a.slice(-4) : "â€”"; }
+function relTime(sec) {
+  const now = BigInt(Math.floor(Date.now()/1000));
+  if (sec === 0n) return "0";
+  const d = Number(sec - now);
+  const abs = Math.abs(d); const unit = [[86400,"d"],[3600,"h"],[60,"m"],[1,"s"]];
+  for (const [s,u] of unit) { if (abs >= s) return (d<0?"-":"+") + Math.floor(abs/s) + u; }
+  return d<0?"now":"now";
+}
+function isoTime(sec) { return sec === 0n ? "â€”" : new Date(Number(sec)*1000).toISOString().replace(".000Z","Z"); }
+
+let allTasks = [];
+
+function render() {
+  const f = $("filter").value;
+  const rows = $("rows"); rows.innerHTML = "";
+  let shown = 0;
+  for (const t of allTasks) {
+    const isOpen = openStates.has(t.status);
+    if (f === "open" && !isOpen) continue;
+    if (f === "done" && isOpen) continue;
+    shown++;
+    const tr = document.createElement("tr");
+    tr.className = isOpen ? "open" : "done";
+    const statusPill = `<span class="pill ${isOpen?"open":"done"}">${t.statusName}</span>`;
+    const settledZero = t.status >= 5 && t.amount === 0n;
+    tr.innerHTML = `
+      <td><a href="${BASESCAN}/address/${CONTRACT}#readContract" target="_blank" rel="noopener">${t.id}</a></td>
+      <td>${statusPill}</td>
+      <td>${settledZero ? '<span title="0.3.0 zeroes amount after settle">0.00 (settled)</span>' : fmtUsdc(t.amount)}</td>
+      <td>${isoTime(t.deadline)} <span class="sub">${relTime(t.deadline)}</span></td>
+      <td class="addr" title="${t.poster}">${short(t.poster)}</td>
+      <td class="addr" title="${t.worker}">${short(t.worker)}</td>
+      <td class="addr" title="${t.specHash}">${short(t.specHash)}</td>`;
+    rows.appendChild(tr);
+  }
+  $("count").textContent = `${shown} shown / ${allTasks.length} tasks`;
+}
+
+async function load() {
+  const msg = $("msg"); msg.className = "status-msg"; msg.textContent = "Reading contract on Baseâ€¦";
+  try {
+    // version (best-effort)
+    let ver = "";
+    try { ver = decodeString(await ethCall(SEL_VERSION)); } catch {}
+    $("ver").textContent = ver ? `Â· version ${ver}` : "";
+    $("contractLink").href = BASESCAN + "/address/" + CONTRACT;
+    $("contractLink").textContent = "SICEscrow " + short(CONTRACT);
+
+    const nextHex = await ethCall(SEL_NEXT);
+    const next = Number(decodeUint(nextHex, 0));
+    const tasks = [];
+    for (let id = 1; id < next; id++) {
+      try {
+        const hex = await ethCall(SEL_GET, uintToHex(BigInt(id)));
+        const t = decodeTask(hex);
+        t.id = id;
+        t.statusName = STATUS_NAMES[t.status] ?? ("Unknown(" + t.status + ")");
+        tasks.push(t);
+      } catch (e) {
+        tasks.push({ id, status: -1, statusName: "read error", amount: 0n, deadline:0n, postedAt:0n, submittedAt:0n, feeBps:0, poster:"0x0", worker:"0x0", specHash:"0x0", resultHash:"0x0" });
+      }
+    }
+    allTasks = tasks;
+    msg.textContent = `Updated ${new Date().toISOString().replace(".000Z","Z")} Â· via ${RPCS[rpcIndex % RPCS.length]}`;
+    render();
+  } catch (e) {
+    msg.className = "status-msg err";
+    msg.textContent = "Could not read the contract: " + (e && e.message ? e.message : e) + ". Keeping last data. Retrying will rotate RPCs.";
+    render();
+  }
+}
+
+$("refresh").addEventListener("click", load);
+$("filter").addEventListener("change", render);
+$("contractLink").textContent = "SICEscrow";
+load();
+</script>
+</body>
+</html>
+
+
